@@ -1,0 +1,57 @@
+name: RikkaCodex
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'jetbrains'
+          java-version: '21'
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web-ui/pnpm-lock.yaml
+
+      - name: Install web-ui dependencies
+        working-directory: web-ui
+        run: pnpm install --frozen-lockfile
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build RikkaCodex debug APK
+        run: ./gradlew :app:assembleGithubDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RikkaCodex-debug-apk
+          path: app/build/outputs/apk/github/debug/*.apk
+
+      - name: Publish prerelease
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rikkacodex
+          name: RikkaCodex
+          prerelease: true
+          body: "RikkaCodex debug build (applicationId me.rerere.rikkahub.debug), with X-Codex-Mode spoof support."
+          files: app/build/outputs/apk/github/debug/*.apk
