@@ -54,6 +54,7 @@ import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
+import me.rerere.ai.util.isCodexModeRequested
 import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
@@ -76,6 +77,19 @@ import kotlin.time.Clock
 
 private const val TAG = "ResponseAPI"
 
+// ── Codex CLI 模式（自定义请求头 X-Codex-Mode: 1 时开启）用的客户端指纹，对齐 openai/codex (codex-rs) ──
+private const val CODEX_CLI_VERSION = "0.177.4"
+private const val CODEX_CLI_USER_AGENT =
+    "codex_cli_rs/0.177.4 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10"
+private const val CODEX_DEFAULT_INSTRUCTIONS = "You are a helpful assistant."
+private val CODEX_INSTALL_ID: String =
+    java.util.UUID.nameUUIDFromBytes("codex-install:rikkahub".toByteArray()).toString()
+
+/** 一次 Codex 请求用到的 id：thread 跟着对话走，turn 每个请求新生成一个 */
+internal class CodexIds(val threadId: String, val turnId: String) {
+    val turnMetadata: String = """{"installation_id":"$CODEX_INSTALL_ID","turn_id":"$turnId"}"""
+}
+
 /**
  * Responses API 请求的目标：发往哪里、怎么鉴权，以及该网关对请求体的特殊要求（[capabilities]）。
  *
@@ -84,6 +98,8 @@ private const val TAG = "ResponseAPI"
 internal class ResponsesEndpoint(
     val url: String,
     val capabilities: ResponseProviderCapabilities = ResponseProviderCapabilities(),
+    // 非 null 时按 Codex CLI 的客户端指纹发请求（请求头 + 请求体）
+    val codex: CodexIds? = null,
     // 构建请求时调用，负责请求头和鉴权；可挂起，以便先刷新 token
     val configureRequest: suspend Request.Builder.() -> Unit,
 )
@@ -104,16 +120,45 @@ class ResponseAPI(
         params: TextGenerationParams
     ): Flow<StreamChunk> = streamText(providerSetting.toResponsesEndpoint(params), messages, params)
 
-    private fun ProviderSetting.OpenAI.toResponsesEndpoint(params: TextGenerationParams) = ResponsesEndpoint(
-        url = "$baseUrl$responsesPath",
-        capabilities = resolveResponseProviderCapabilities(baseUrl.toHttpUrl().host),
-        configureRequest = {
-            headers(mergeCustomHeaders(params.customHeaders))
-            addHeader("Authorization", "Bearer ${keyRoulette.next(apiKey, id.toString())}")
-            configureReferHeaders(baseUrl)
-            configureSessionHeaders(baseUrl, params.sessionId)
-        },
-    )
+    private fun ProviderSetting.OpenAI.toResponsesEndpoint(params: TextGenerationParams): ResponsesEndpoint {
+        val codexRequested =
+            customHeaders.isCodexModeRequested() || params.customHeaders.isCodexModeRequested()
+        val codex = if (codexRequested) CodexIds(
+            threadId = params.sessionId ?: java.util.UUID.randomUUID().toString(),
+            turnId = java.util.UUID.randomUUID().toString(),
+        ) else null
+        return ResponsesEndpoint(
+            url = "$baseUrl$responsesPath",
+            capabilities = resolveResponseProviderCapabilities(baseUrl.toHttpUrl().host).let { capabilities ->
+                if (codex != null) capabilities.copy(
+                    // Codex CLI 不发 temperature / top_p / max_output_tokens，且总是要加密推理内容
+                    supportsSamplingParams = false,
+                    alwaysIncludeEncryptedContent = true,
+                ) else capabilities
+            },
+            codex = codex,
+            configureRequest = {
+                val merged = mergeCustomHeaders(params.customHeaders)
+                headers(merged)
+                addHeader("Authorization", "Bearer ${keyRoulette.next(apiKey, id.toString())}")
+                configureReferHeaders(baseUrl)
+                if (codex == null) {
+                    configureSessionHeaders(baseUrl, params.sessionId)
+                } else {
+                    // 请求头对齐 Codex CLI：缺的补上，用户自己填的值优先；不再带 RikkaHub 的 X-Session-ID
+                    if (merged["originator"] == null) header("originator", "codex_cli_rs")
+                    if (merged["version"] == null) header("version", CODEX_CLI_VERSION)
+                    if (merged["User-Agent"] == null) header("User-Agent", CODEX_CLI_USER_AGENT)
+                    if (merged["Accept-Encoding"] == null) header("Accept-Encoding", "identity")
+                    header("session-id", codex.threadId)
+                    header("thread-id", codex.threadId)
+                    header("x-client-request-id", codex.turnId)
+                    header("x-codex-turn-metadata", codex.turnMetadata)
+                    header("x-codex-window-id", "${codex.threadId}:0")
+                }
+            },
+        )
+    }
 
     internal suspend fun generateText(
         endpoint: ResponsesEndpoint,
@@ -125,6 +170,7 @@ class ResponseAPI(
             messages = messages,
             params = params,
             stream = false,
+            codex = endpoint.codex,
         )
         val request = Request.Builder()
             .url(endpoint.url)
@@ -159,6 +205,7 @@ class ResponseAPI(
             messages = messages,
             params = params,
             stream = true,
+            codex = endpoint.codex,
         )
         val request = Request.Builder()
             .url(endpoint.url)
@@ -223,7 +270,8 @@ class ResponseAPI(
         capabilities: ResponseProviderCapabilities,
         messages: List<UIMessage>,
         params: TextGenerationParams,
-        stream: Boolean
+        stream: Boolean,
+        codex: CodexIds? = null,
     ): JsonObject {
         return buildJsonObject {
             put("model", params.model.modelId)
@@ -243,6 +291,10 @@ class ResponseAPI(
                 ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("\n") { it.text }
             val systemRole = capabilities.systemMessageRole
             if (systemPrompt != null && systemRole == null) put("instructions", systemPrompt)
+            // Codex CLI 总会带 instructions，哪怕只是默认的一句话
+            if (codex != null && systemRole == null && systemPrompt.isNullOrBlank()) {
+                put("instructions", CODEX_DEFAULT_INSTRUCTIONS)
+            }
 
             // messages
             putJsonArray("input") {
@@ -319,6 +371,23 @@ class ResponseAPI(
                             }
                         }
                     }
+                }
+            }
+
+            // Codex CLI 模式：会话/轮次 id 与 client_metadata 放进请求体
+            if (codex != null) {
+                put("client_metadata", buildJsonObject {
+                    put("session_id", codex.threadId)
+                    put("thread_id", codex.threadId)
+                    put("turn_id", codex.turnId)
+                    put("x-codex-installation-id", CODEX_INSTALL_ID)
+                    put("x-codex-turn-metadata", codex.turnMetadata)
+                    put("x-codex-window-id", "${codex.threadId}:0")
+                })
+                put("parallel_tool_calls", true)
+                put("tool_choice", "auto")
+                if (!useFunctionTools && params.model.tools.isEmpty()) {
+                    putJsonArray("tools") {}
                 }
             }
         }.mergeCustomBody(params.customBody)
