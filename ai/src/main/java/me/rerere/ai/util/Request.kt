@@ -16,10 +16,17 @@ import okhttp3.Request
 import okhttp3.ResponseBody
 import okhttp3.internal.http.RealResponseBody
 
+/** 客户端专用的 Codex CLI 模式开关：值为 1 时按 Codex CLI 发请求，这个头本身不会发给服务端 */
+const val CODEX_MODE_HEADER = "X-Codex-Mode"
+
+fun List<CustomHeader>.isCodexModeRequested(): Boolean = any { header ->
+    header.name.equals(CODEX_MODE_HEADER, ignoreCase = true) && header.value.trim() == "1"
+}
+
 fun List<CustomHeader>.toHeaders(): Headers {
     return Headers.Builder().apply {
         this@toHeaders
-            .filter { it.name.isNotBlank() }
+            .filter { it.name.isNotBlank() && !it.name.equals(CODEX_MODE_HEADER, ignoreCase = true) }
             .forEach {
                 add(it.name, it.value)
             }
